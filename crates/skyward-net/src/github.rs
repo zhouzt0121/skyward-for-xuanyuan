@@ -5,7 +5,7 @@ use anyhow::{bail, ensure, Context, Result};
 use serde::Deserialize;
 
 /// Where GitHub answers which release of Skyward is the newest.
-pub const LATEST: &str = "https://api.github.com/repos/kirklin/skyward/releases/latest";
+pub const LATEST: &str = "https://api.github.com/repos/zhouzt0121/skyward-for-xuanyuan/releases/latest";
 
 /// The version of GitHub's API the answer is read as.
 const API_VERSION: &str = "2022-11-28";
@@ -78,10 +78,17 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
     let version = tag.strip_prefix('v').with_context(|| format!("the newest release is tagged {tag}, which is not v and a version"))?;
     let newest = semver::Version::parse(version).with_context(|| format!("the newest release is tagged {tag}"))?;
     let this = semver::Version::parse(running).with_context(|| format!("this build's version is {running}"))?;
-    // Each zip is named skyward-, the tag, the phone's codename, and the
-    // stock build the image is made on.
-    let start = format!("skyward-{tag}-{codename}-");
-    let build = match release.assets.into_iter().find(|a| a.name.starts_with(&start) && a.name.ends_with(".zip")) {
+    // This fork publishes either the image itself or a zip wrapping it,
+    // named skyward-, the tag and the phone's codename; older upstream
+    // releases add the stock build to the name, which is accepted too.
+    let start = format!("skyward-{tag}-{codename}");
+    let for_phone = |name: &str| {
+        name.starts_with(&start)
+            && matches!(name.as_bytes().get(start.len()), None | Some(b'-') | Some(b'.'))
+    };
+    let build = match release.assets.into_iter().find(|a| {
+        for_phone(&a.name) && (a.name.ends_with(".img") || a.name.ends_with(".zip"))
+    }) {
         None => None,
         Some(a) => {
             let sha256 = a.digest.as_deref().and_then(|d| d.strip_prefix("sha256:")).with_context(|| format!("GitHub gives no SHA-256 of {}", a.name))?;

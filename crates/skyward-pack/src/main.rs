@@ -68,6 +68,11 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// A folder holding se_omapi as system/bin/se_omapi and its service
+        /// description as se_omapi.xml, for a phone whose weaver reaches a
+        /// Thales secure element through OMAPI.
+        #[arg(long)]
+        omapi: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -125,7 +130,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, omapi, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -155,6 +160,9 @@ fn main() -> Result<()> {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            if let Some(stage) = &omapi {
+                install_omapi(&mut rd, stage, &read)?;
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
@@ -254,6 +262,33 @@ const TASK_PROFILES: &[u8] = include_bytes!("task_profiles.json");
 /// The init rules that give the USB port file transfer beside adb, which a
 /// stock recovery does not offer.
 const MTP_RC: &[u8] = include_bytes!("mtp.rc");
+
+/// The OMAPI service a weaver reaches a secure element through, and the
+/// description that lets it register. A stock recovery that already carries
+/// the service keeps its own: two answers to the same name would replace
+/// one another.
+const OMAPI_FILES: [(&str, &str, u32); 2] = [
+    ("system/bin/se_omapi", "system/bin/se_omapi", 0o755),
+    ("se_omapi.xml", "system/etc/vintf/manifest/se_omapi.xml", 0o644),
+];
+
+/// Put the OMAPI service and its description into `rd`, from `stage`.
+fn install_omapi(
+    rd: &mut Ramdisk,
+    stage: &Path,
+    read: &impl Fn(&PathBuf) -> Result<Vec<u8>>,
+) -> Result<()> {
+    if rd.find(OMAPI_FILES[0].1).is_some() {
+        return Ok(());
+    }
+    let at = |name: &str| stage.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
+    for (from, to, mode) in OMAPI_FILES {
+        let bytes = read(&at(from))
+            .with_context(|| format!("--omapi: {} is not in {}", from, stage.display()))?;
+        rd.add(to, mode, bytes)?;
+    }
+    Ok(())
+}
 
 /// A property file without the lines that set any of `names`.
 fn without(props: &[u8], names: &[&str]) -> Vec<u8> {

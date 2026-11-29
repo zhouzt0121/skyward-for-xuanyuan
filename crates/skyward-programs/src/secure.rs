@@ -169,7 +169,7 @@ enum Ready {
 /// weaver; and start the boot control.
 pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
     let mut out = Vec::new();
-    let start = |out: &mut Vec<Step>, started: Started| out.push(Step::Start(Box::new(started)));
+    let start = |out: &mut Vec<Step>, started: Started| out.push(Step::Start(Box::new(rooted(phone, started))));
     if let Some(listeners) = named(phone, LISTENERS)? {
         start(&mut out, started(phone, listeners, Ready::Property(LISTENERS_READY), Vec::new()));
     }
@@ -267,7 +267,7 @@ fn weaver(phone: &Phone) -> Result<Vec<Step>> {
                 .iter()
                 .find(|s| s.described.kind == Kind::Aidl && format!("{}.{}", s.described.package, s.described.interface) == *interface)
                 .with_context(|| format!("{} goes through {interface}, which the phone does not describe", program.path))?;
-            out.push(Step::Start(Box::new(element(phone, &own.described.name())?)));
+            out.push(Step::Start(Box::new(rooted(phone, element(phone, &own.described.name())?))));
         }
         Through::ElementService => {
             ensure!(described(phone, Kind::Aidl, ELEMENT_SERVICE).is_some(), "{} goes through {ELEMENT_SERVICE}, which the phone does not describe", program.path);
@@ -282,7 +282,7 @@ fn weaver(phone: &Phone) -> Result<Vec<Step>> {
             for name in embedded {
                 let started = element(phone, &name)?;
                 if !out.iter().any(|step| matches!(step, Step::Start(s) if s.service.path == started.service.path)) {
-                    out.push(Step::Start(Box::new(started)));
+                    out.push(Step::Start(Box::new(rooted(phone, started))));
                 }
             }
             out.push(Step::ServeElements);
@@ -290,7 +290,7 @@ fn weaver(phone: &Phone) -> Result<Vec<Step>> {
     }
     let mut weaver = started(phone, program, Ready::Service(WEAVER.into()), besides(phone, program, WEAVER, |_| false));
     weaver.anew = *through == Through::ElementService;
-    out.push(Step::Start(Box::new(weaver)));
+    out.push(Step::Start(Box::new(rooted(phone, weaver))));
     Ok(out)
 }
 
@@ -390,6 +390,20 @@ fn one<'a>(phone: &Phone, what: &str, candidates: Vec<&'a Program>) -> Result<Op
         }
     }
     Ok(None)
+}
+
+/// On a phone whose key services must run as root, override the user its
+/// own script names. Every other phone keeps the user its script gives.
+fn rooted(phone: &Phone, mut started: Started) -> Started {
+    if phone
+        .properties
+        .get("ro.skyward.root_key_services")
+        .map(String::as_str)
+        == Some("1")
+    {
+        started.service.user = Some("root".into());
+    }
+    started
 }
 
 /// `program` as it is started: from where its partition is mounted, as the

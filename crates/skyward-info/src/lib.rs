@@ -11,12 +11,31 @@ use std::path::Path;
 use std::str::FromStr;
 use std::sync::Mutex;
 
-/// Version of this build, shown on the About page.
-pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Version of this build, shown on the About page and used by the update
+/// check. This fork numbers its releases after the xuanyuan repository's
+/// own tags, independently of the Cargo version of the upstream it builds on.
+pub const VERSION: &str = "1.0.1";
 
 const CPU: &str = "/sys/devices/system/cpu";
 const POWER_SUPPLY: &str = "/sys/class/power_supply";
 const SYS_BLOCK: &str = "/sys/class/block";
+
+/// The installed system's own name for its release. A ported ColorOS leaves
+/// Xiaomi's version property in the base system image, so that property is
+/// asked only where ColorOS has not named a release of its own. An official
+/// HyperOS is named by the property the device configuration gives.
+pub fn os_version(get: impl Fn(&str) -> Option<String>, configured: &str) -> Option<String> {
+    if get("ro.build.version.oplusrom").is_some() {
+        let said = get("ro.build.version.oplusrom.display")
+            .or_else(|| get("ro.build.display.id.show"))
+            .or_else(|| get("ro.build.version.oplusrom"))?;
+        return Some(match said.starts_with("ColorOS") {
+            true => said,
+            false => format!("ColorOS {said}"),
+        });
+    }
+    get(configured).or_else(|| get("ro.build.display.id"))
+}
 
 /// What the recovery shows about the device. A source that may legitimately
 /// be absent (no battery driver loaded, build properties missing from the
@@ -166,7 +185,7 @@ pub fn collect_with(cfg: &DeviceConfig, battery: Option<Battery>) -> Result<Devi
         ram_kib: mem_total(&read("/proc/meminfo")?)?,
         panel: (d.width > 0 && d.height > 0).then_some((d.width, d.height)),
         screen: d.diagonal,
-        os_version: system.get(&cfg.device.os_version_prop),
+        os_version: os_version(|name| system.get(name), &cfg.device.os_version_prop),
         android: system.get("ro.build.version.release"),
         locale: system.get("ro.product.locale"),
         time_zone: system.get(TIME_ZONE).filter(|zone| !zone.is_empty()),

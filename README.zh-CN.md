@@ -1,10 +1,15 @@
 ![Skyward Recovery](assets/hero.jpg)
 
-# Skyward
+# Skyward for the Xiaomi 15 Ultra
 
 [English](README.md) | 简体中文
 
-Skyward 是使用 Rust 编写的 recovery，从零开始编写。
+Skyward 是使用 Rust 编写的 recovery，从零开始编写。本分支只为一部手机构建：
+**小米 15 Ultra（`xuanyuan`）**，基于国内 OS4.0.4.0.XOACNXM 底包。此分支的
+发布和更新检查都指向[本仓库](https://github.com/zhouzt0121/skyward-for-xuanyuan/releases)。
+
+手机配置在 `devices/xuanyuan.toml`；Thales 安全元件的 OMAPI 服务来自
+`resources/omapi/`。
 
 <p align="center">
   <img src="assets/home.png" width="30%" alt="首页">

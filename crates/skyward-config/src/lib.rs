@@ -284,6 +284,10 @@ pub struct Device {
     /// System property that carries the vendor OS version.
     #[serde(default = "default_os_version_prop")]
     pub os_version_prop: String,
+    /// The key services need root on this phone's built system, so run them
+    /// as root even where the phone's own rc names another user.
+    #[serde(default)]
+    pub root_key_services: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
