@@ -15,30 +15,12 @@ os_version_prop = "ro.mi.os.version.incremental"
 width = 1440
 height = 3200
 density = 600
-diagonal = 6.73
-# The radius a page's corners are rounded to as it slides in. Measured
-# against the glass: 168 and 384 were both too round, 96 too square, and 140
-# is what the stock settings round theirs to on this phone.
-corner_radius = 140
-# The panel is left in the mode it comes up in. This phone's panel has a
-# 120 Hz mode beside its 60, and switching to it once the pages are up is a
-# modeset the display controller pays for in power; a recovery's pages are
-# mostly still, and 60 draws the moving ones well enough. Naming `true` here
-# would switch it, as the builds before 0.2.3 did on every phone.
-fastest_refresh = false
 
 [modules]
 sources = ["vendor_boot", "vendor_dlkm", "vendor", "system_dlkm"]
 # The touchscreen: Synaptics TouchComm over SPI behind Xiaomi's touch
 # layer, the one touch driver the phone's own modules.load lists.
-#
-# The secure element: the Thales weaver reads and writes the slots that
-# guard a lock-screen secret through the eSE, and the eSE's driver is the
-# /dev/st54spi_gpio node from stm_st54se_gpio, with the NFC controller's
-# I2C driver beside it. YARP loads them in recovery for the same reason;
-# without them the eSE HAL answers "eseGetVendorId: Unknown eSE HW" and
-# the weaver's transport has no element to reach.
-load = ["synaptics_tcm2", "stm_st54se_gpio", "stm_nfc_i2c"]
+load = ["synaptics_tcm2"]
 
 # As on the 17 Ultra, no init script of the phone's starts touch_report:
 # the touch feature service turns the controller's raw frames into
@@ -48,24 +30,6 @@ load = ["synaptics_tcm2", "stm_st54se_gpio", "stm_nfc_i2c"]
 # controller and not yet tried on this phone's.
 [touch]
 writes = [{ path = "/sys/class/touch/touch_dev/enable_touch_raw", value = "0" }]
-# Two taps on the dark panel light it again, as the phone's own system's
-# double tap does. Its controller keeps reporting fingers while the panel is
-# off, so the taps arrive. This only says the panel *can*: the gesture is a
-# switch on the settings page and ships off, because it costs the phone its
-# suspend — the panel has to keep dozing dark for the taps to be felt, since
-# Xiaomi's driver suspends the touch IC on the panel's blanking notice, so a
-# panel taken down is a touchscreen that reports nothing.
-double_tap = true
-
-# The node the phone's own init opens to every program as it boots, which a
-# recovery leaves the owner's alone. The touch layer writes positions through
-# it: made root's alone, the controller reports nothing and the panel stays
-# still though its driver is loaded.
-[[owners]]
-user = "root"
-group = "root"
-mode = 0o666
-paths = ["/dev/xiaomi-touch"]
 
 # What the phone's own init runs once the system has finished starting, as
 # kernel-post-boot in /vendor/etc/init/hw/init.qti.kernel.rc. The kernel
@@ -74,14 +38,6 @@ paths = ["/dev/xiaomi-touch"]
 # down and sets how the memory bus scales. Without it the CPUs stay at
 # their highest clock and voltage even while idle, and the phone slowly
 # heats up.
-
-[firmware]
-partition = "modem"
-
-[partitions]
-mounted = ["persist"]
-
-
 [[service]]
 path = "/vendor/bin/sh"
 args = ["/vendor/bin/init.kernel.post_boot.sh"]
@@ -90,145 +46,10 @@ oneshot = true
 user = "root"
 groups = ["root", "system", "wakelock", "graphics"]
 
-# 1. TEE 通信守护进程
-[[service]]
-path = "/vendor/bin/qseecomd"
-libraries = ["/system/lib64", "/vendor/lib64"]
-ready_property = "vendor.sys.listeners.registered"
-sockets = [{ name = "notify-topology", kind = "stream", mode = 0o660, user = "system", group = "drmrpc" }]
-user = "root"
-groups = ["root", "drmrpc"]
-
-# 2. TEE 的 mink 通道
-# The TEE's own IPC: a trustlet that waits for a mink service has its session
-# refused until one is listening, and the secure element's trusted app is one
-# of them. The phone's own init starts ssgtzd for that at early-boot and gives
-# it the two listeners; without it the eSE HAL's TEEC_OpenSession comes back
-# 0xFFFF0000, so the element never opens, se_omapi finds no card, and every
-# call to the weaver answers with its own error 1 - which is what this phone
-# did. Nothing registers with the service directory: what listens is a socket,
-# and the programs after it are the ones that use it.
-[[service]]
-path = "/vendor/bin/ssgtzd"
-libraries = ["/system/lib64", "/vendor/lib64"]
-sockets = [
-    { name = "ssgtzd", kind = "stream", mode = 0o660, user = "system", group = "oem_2912" },
-    { name = "ssgtzd_opener", kind = "stream", mode = 0o660, user = "system", group = "system" },
-]
-user = "system"
-groups = ["system", "oem_2912", "wakelock"]
-capabilities = ["WAKE_ALARM", "BLOCK_SUSPEND"]
-
-# 3. TEE 应用加载器
-# This daemon asks for ANDROID_SOCKET_hlos_mink_opener, the listener its init
-# service creates. Without that descriptor it exits at once, leaving every
-# service that talks to the TEE unable to start.
-[[service]]
-path = "/vendor/bin/hlosminkdaemon"
-libraries = ["/system/lib64", "/vendor/lib64"]
-sockets = [{ name = "hlos_mink_opener", kind = "stream", mode = 0o660, user = "system", group = "system" }]
-user = "system"
-groups = ["system"]
-capabilities = ["WAKE_ALARM", "BLOCK_SUSPEND"]
-
-# 4. KeyMint 密钥服务
-# The binary is the one this build carries: the phone has no
-# android.hardware.security.onekeymint-service-qti, which other Xiaomi builds
-# of the same chip do. Its init script runs it as system in system and
-# drmrpc.
-[[service]]
-path = "/vendor/bin/hw/android.hardware.security.keymint-service-qti"
-libraries = ["/system/lib64", "/vendor/lib64"]
-ready_service = "android.hardware.security.keymint.IKeyMintDevice/default"
-registers = [
-    "android.hardware.security.keymint.IRemotelyProvisionedComponent/default",
-    "android.hardware.security.secureclock.ISecureClock/default",
-    "android.hardware.security.sharedsecret.ISharedSecret/default",
-]
-user = "system"
-groups = ["system", "drmrpc"]
-
-# 5. Gatekeeper 凭证验证服务
-# Not the Rust one: this build ships the C one, run as root as the phone's own
-# recovery runs it. libqtigatekeeper is in the vendor partition's hw folder,
-# where the phone keeps the half of a HAL that its own init script adds to the
-# search path.
-#
-# Root, where the stock rc says system: that rc is only reached once init has
-# turned the service on with a property, and this recovery starts the program
-# itself instead. The trustlet behind libqtigatekeeper is reached through
-# QSEECom, and a program that cannot open it answers every call as though the
-# secure world had taken the credential and written no note for the key
-# service -- which is what this phone did while it ran as system.
-[[service]]
-path = "/vendor/bin/hw/android.hardware.gatekeeper-service-qti"
-libraries = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw"]
-ready_service = "android.hardware.gatekeeper.IGatekeeper/default"
-user = "root"
-groups = ["system"]
-
-# 6. 安全元件服务
-# The phone's secure element is Qualcomm's, and it registers one service for
-# each of SIM1, SIM2 and eSE1. There is no Goodix one on this build, and no
-# description file of the name the earlier configuration named. libEseUtils
-# is in the hw folder, as gatekeeper's is.
-#
-# Root, where the stock rc says system: the HAL asks the element for its
-# vendor id before it can open the TA, and that answer comes back through
-# the ADSP the recovery boots once its modules are in. YARP runs it as root
-# on this phone, and the service the Thales weaver reaches its element
-# through is this one.
-[[service]]
-path = "/vendor/bin/hw/android.hardware.secure_element-service.qti"
-libraries = ["/system/lib64", "/vendor/lib64", "/vendor/lib64/hw"]
-ready_service = "android.hardware.secure_element.ISecureElement/eSE1"
-registers = [
-    "android.hardware.secure_element.ISecureElement/SIM1",
-    "android.hardware.secure_element.ISecureElement/SIM2",
-]
-user = "root"
-groups = ["root", "nfc"]
-
-# 7. OMAPI
-# The Thales weaver reaches the secure element through
-# android.se.omapi.ISecureElementService/default, which system_server serves
-# on Android. se_omapi, packed into the ramdisk with its description, serves
-# it here. It loads its two interface libraries from the vendor partition and
-# the rest from the recovery's own, and asks for eSE1, so it starts after the
-# secure element and before the weaver. Run as root, as YARP runs it.
-[[service]]
-path = "/system/bin/se_omapi"
-libraries = ["/system/lib64", "/vendor/lib64"]
-ready_service = "android.se.omapi.ISecureElementService/default"
-user = "root"
-groups = ["root", "system"]
-
-# 8. Weaver 服务
-# Thales' weaver, run as vendor_thales_weaver in that group, system and
-# drmrpc, as its init script on the odm partition has it.
-[[service]]
-path = "/odm/bin/hw/android.hardware.weaver-service.thales"
-libraries = ["/system/lib64", "/vendor/lib64", "/odm/lib64"]
-ready_service = "android.hardware.weaver.IWeaver/default"
-user = "vendor_thales_weaver"
-groups = ["vendor_thales_weaver", "system", "drmrpc"]
-
-# The boot control, which says which slot the bootloader starts next and
-# switches it, writing where the bootloader reads it. It comes last: the
-# phone is usable without it.
-[[service]]
-path = "/vendor/bin/hw/android.hardware.boot-service.qti"
-libraries = ["/system/lib64", "/vendor/lib64"]
-ready_service = "android.hardware.boot.IBootControl/default"
-user = "root"
-groups = ["root"]
-
-# WLAN: the peach node in the device tree, driven by qca_cld3_peach_v2, the
-# one of the two Peach drivers this build loads. The driver asks the cnss
-# platform device for its firmware, and waits there until that device is told
-# the file system is ready. The node that says so is the one the driver was
-# given, under the platform device itself, not a path of its own.
-# Their cfg80211 asks for rfkill, one of the kernel's own modules in
+# WLAN: the peach node in the device tree, which either of the two Peach
+# drivers the phone's own modules.load lists and its modules.blocklist
+# leaves may drive, by the chip's revision; the phone loads both, and so do
+# these. Their cfg80211 asks for rfkill, one of the kernel's own modules in
 # system_dlkm, as the 17 Ultra's does. Its recovery covers the vendor
 # partition's firmware folder with the modem's, as the 13 Ultra's does, so
 # the settings and the MAC address are given to the loader again, under
@@ -237,13 +58,8 @@ groups = ["root"]
 # wpa_supplicant runs on the recovery's own libraries before the vendor
 # partition's, as on the 17 Ultra.
 [wlan]
-modules = ["rfkill", "qca_cld3_peach_v2"]
-writes = [{ path = "/sys/bus/platform/devices/b0000000.qcom,cnss-peach/fs_ready", value = "1" }]
-# The same switch set back when the WLAN is put away, as the phone's own init
-# does as it goes down: the driver stops the chip on it, and a chip left
-# running is one the system's driver finds already up when it boots, which it
-# cannot start cold -- the WLAN then stays dead until the phone loses power.
-release = [{ path = "/sys/bus/platform/devices/b0000000.qcom,cnss-peach/fs_ready", value = "0" }]
+modules = ["rfkill", "qca_cld3_peach", "qca_cld3_peach_v2"]
+writes = [{ path = "/sys/kernel/cnss/fs_ready", value = "1" }]
 firmware = [
     { name = "wlan/qca_cld/peach/WCNSS_qcom_cfg.ini", path = "/vendor/etc/wifi/peach/WCNSS_qcom_cfg.ini" },
     { name = "wlan/qca_cld/peach/wlan_mac.bin", partition = "persist", path = "wlan/wlan_mac.bin" },
@@ -261,95 +77,17 @@ probe = "http://connect.rom.miui.com/generate_204"
 server = "https://update.miui.com/updates/miotaV3.php"
 
 # The stock build the recovery is made on: the Chinese system's
-# OS4.0.0.19, whose full update package on the phone maker's own download
+# OS3.0.309.0, whose full update package on the phone maker's own download
 # server holds the recovery partition the recovery is built on top of.
 [stock]
-version = "OS4.0.0.19.XOBCNXM"
-package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS4.0.0.19.XOBCNXM/haotian-ota_full-OS4.0.0.19.XOBCNXM-user-17.0-2f40c16d06.zip"
-recovery = "657f3bed0afa0be2a9dbc07ed3d511c6acda4f82c2c5c99983b9c86d7d9358b7"
-# This phone's motor is Cirrus Logic's CS40L26 on i2c 0-0043, driven by
-# cs40l26-core and cs40l26-i2c. Its probe reads the firmware through the
-# kernel's loader, and ends with error -2 when the file is not there, so no
-# force-feedback device appears until it is.
-#
-# The firmware sits at the top of /odm/firmware, which is the fourth of the
-# phone's own firmware folders: the kernel's firmware_class.path names
-# /odm/firmware/o8, but no such folder is in this build, so the files are
-# given by name through the recovery's own loader folders. The probe reads
-# the wavetable in cs40l26.bin beside the wmfw, and the phone's own boot has
-# it load the service, driver-level and audio-to-haptic files after them:
-# without the set the DSP comes up with no waveforms to play.
-#
-# The click is a sine the driver makes up from the period and the strength,
-# at the frequency the calibration file says the motor swings at. Handing
-# the driver samples instead, or naming a waveform it keeps, has it compose
-# a wavetable of its own, which this motor's firmware refuses ("Invalid OWT
-# index: -1" in the kernel log): no click loads, and the recovery that asked
-# for one ends.
+version = "OS3.0.309.0.WOBCNXM"
+package = "https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS3.0.309.0.WOBCNXM/haotian-ota_full-OS3.0.309.0.WOBCNXM-user-16.0-f9387d12d7.zip"
+recovery = "675c3755a00c993ad706550d79377e906abe2547f423f29ced2fb3587d170bd8"
+
+# qcom-hv-haptics (qcom,hv-haptics in its dtbo), whose driver says the
+# motor's resonant frequency as the 17 Ultra's does; the click is made from
+# samples at that frequency, and the strengths are the 17 Ultra's. Neither
+# is yet tried on this phone's motor.
 [haptics]
-modules = ["cs40l26-core", "cs40l26-i2c"]
-resonance = "/sys/bus/i2c/devices/0-0043/input/input6/calibration/f0_stored"
-firmware = [
-    { name = "cs40l26.wmfw", path = "/odm/firmware/cs40l26.wmfw" },
-    { name = "cs40l26.bin", path = "/odm/firmware/cs40l26.bin" },
-    { name = "cs40l26-svc.bin", path = "/odm/firmware/cs40l26-svc.bin" },
-    { name = "cs40l26-dvl.bin", path = "/odm/firmware/cs40l26-dvl.bin" },
-    { name = "cs40l26-dbc.bin", path = "/odm/firmware/cs40l26-dbc.bin" },
-    { name = "cs40l26-a2h.bin", path = "/odm/firmware/cs40l26-a2h.bin" },
-]
-# From four tenths to the whole of what the waveform drives the motor with:
-# the owner tried the click at the old three quarters and found both ends of
-# the slider too weak, so the ceiling is the driver's own top now. If the
-# motor rattles at the top end, that is where the rattle is, and it is the
-# ceiling that comes down rather than the slider's reach.
-strength = { lightest = 0.4, strongest = 1.0 }
-
-# The panel's own doze, as the system's always-on display uses it, tried by
-# hand in the recovery.
-#
-# The way in is command set 44 (mi,mdss-dsi-doze-hbm-command) rather than 45
-# (mi,mdss-dsi-doze-lbm-command): the panel's device tree drives the low one
-# at DBV 35 and the high one at DBV 412, and at 35 the face on the glass can
-# be seen only in the dark. Both keep the frame up with the backlight written
-# to 0, and set 18 (qcom,mdss-dsi-nolp-command) brings the panel back, the
-# backlight being written again after it.
-#
-# 1 goes to the driver's doze-brightness feature before the panel dozes: it
-# has two levels, and the driver calls 1 `doze_brightness_high`.
-[aod]
-enter = [{ id = 3, value = "1" }]
-enter_cmds = [44]
-leave_cmds = [18]
-
-# The recovery's own logd loads libsysutils and libcap, which the stock
-# recovery leaves out, so it ends as soon as init starts it...
-[logd]
-libraries = ["/mnt/system/system/lib64/libsysutils.so", "/mnt/system/system/lib64/libcap.so"]
-
-# The partitions a backup of the baseband and EFS takes...
-[backup]
-efs = ["modemst1", "modemst2", "fsg", "fsc", "persist"]
-data_skipped = [
-    "vendor/tzstorage",
-    "vendor/qtee",
-    "vendor/mitee",
-    "vendor/goodix",
-    "vendor/fingerprint",
-    "vendor/fpdata",
-    "vendor/misc/mi_fp",
-]
-
-# Where the phone's own programs keep logs in the data partition...
-[wipe]
-logs = [
-    "/data/miuilog",
-    "/data/vendor/diag",
-    "/data/vendor/bsplog",
-    "/data/vendor/log",
-    "/data/vendor/ramdump",
-    "/data/vendor/ramdump_ssr",
-    "/data/vendor/ssrdump",
-    "/data/vendor/tombstones",
-    "/data/vendor/wlan_logs",
-]
-
+resonance = "/sys/class/qcom-haptics/lra_frequency_hz"
+strength = { lightest = 0.25, strongest = 0.75 }

@@ -1,5 +1,10 @@
 # Working on Skyward
 
+> Historical notes carried over from the earlier haotian fork. This branch
+> builds `xuanyuan` on upstream Skyward 0.5.1; the device paths, workflow
+> names and release numbering below describe that older fork and are kept
+> for their measurements, not as the current layout.
+
 Notes for whoever picks this codebase up next — human or agent. They are the
 things this project's own history cost the most to learn.
 

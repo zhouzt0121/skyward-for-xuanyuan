@@ -111,13 +111,11 @@ fn run(phone: &Phone, command: &[String]) -> Result<Started> {
         ready_property: None,
         ready_service: None,
         registers: Vec::new(),
-        description: None,
         ready_hardware_service: None,
         when: None,
         user: as_whom.get(1).cloned(),
         groups: as_whom.iter().skip(2).cloned().collect(),
         capabilities: Vec::new(),
-        sockets: Vec::new(),
     };
     Ok(Started::from(service))
 }
@@ -154,13 +152,11 @@ mod tests {
             ready_property: None,
             ready_service: None,
             registers: Vec::new(),
-            description: None,
             ready_hardware_service: None,
             when: None,
             user: user.map(str::to_string),
             groups: words(groups),
             capabilities: Vec::new(),
-            sockets: Vec::new(),
         })))
     }
 

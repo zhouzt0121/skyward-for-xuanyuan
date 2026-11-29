@@ -19,7 +19,7 @@ pub const FIRST_STAGE: &str = "/lib/modules";
 /// than two characters.
 pub fn canonical(path: &str) -> Option<String> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    let name = name.strip_suffix(".ko").unwrap_or(name);
+    let name = name.trim_suffix(".ko");
     if name.len() <= 1 {
         return None;
     }
@@ -37,7 +37,7 @@ pub fn cmdline_options(cmdline: &str) -> Vec<(String, String)> {
     let mut start = 0;
     for (i, b) in cmdline.bytes().enumerate() {
         if b == b'"' {
-            in_quotes = !in_quotes;
+            in_quotes.toggle();
         }
         if in_quotes {
             continue;
@@ -331,7 +331,7 @@ impl Modprobe {
         let module = canonical(path).unwrap_or_default();
         let options = self.options.get(&module).cloned().unwrap_or_default();
         let file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(path).with_context(|| format!("open {path}"))?;
-        match crate::finit_module(&file, std::path::Path::new(path), &options) {
+        match crate::finit_module(&file, &options) {
             Ok(()) => self.count += 1,
             Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {}
             Err(e) => return Err(e).with_context(|| format!("load {path} with {options:?}")),

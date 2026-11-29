@@ -27,16 +27,6 @@ pub fn partial(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// The package called `name` in `folder`, where `name` is a package's own
-/// name: one plain path component, with nothing in it that leads out of the
-/// folder. The name comes from the update server, and what it names is
-/// deleted, so a name that does not hold up here is no package at all.
-pub fn package(folder: &Path, name: &str) -> Option<PathBuf> {
-    let only = Path::new(name);
-    let plain = matches!(only.components().next(), Some(std::path::Component::Normal(_))) && only.components().count() == 1;
-    plain.then(|| folder.join(only))
-}
-
 /// How far a download has come.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Progress {
@@ -101,16 +91,6 @@ impl std::fmt::Display for NoRoom {
 
 impl std::error::Error for NoRoom {}
 
-/// The bytes free for anyone to write in the filesystem `dir` is on.
-pub fn free(dir: &Path) -> Result<u64> {
-    let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).context("a path with a NUL")?;
-    let mut s: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(c.as_ptr(), &mut s) } != 0 {
-        return Err(std::io::Error::last_os_error()).with_context(|| format!("read the free space of {}", dir.display()));
-    }
-    Ok(s.f_bavail as u64 * s.f_frsize as u64)
-}
-
 /// The digest, by `D`, of what `file` holds, read from its start.
 fn hash_of<D: Digest>(file: &mut File, total: u64, stop: &AtomicBool, progress: &mut dyn FnMut(Progress)) -> Result<D> {
     let mut hash = D::new();
@@ -127,22 +107,6 @@ fn hash_of<D: Digest>(file: &mut File, total: u64, stop: &AtomicBool, progress: 
         hash.update(&buf[..n]);
         done += n as u64;
         progress(Progress::Checking { done, total });
-    }
-}
-
-fn hex(digest: &[u8]) -> String {
-    digest.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// How much of the package a download already holds, to go on from: what is
-/// in the part, which is what the range it asks for starts at. A part longer
-/// than the package cannot be of it — the server now offers something else —
-/// so nothing of it is kept.
-fn resume_from(have: u64, total: u64) -> u64 {
-    if have > total {
-        0
-    } else {
-        have
     }
 }
 
@@ -169,12 +133,12 @@ fn fetch_as<D: Digest>(agent: &ureq::Agent, url: &str, path: &Path, sum: &str, s
     }
     let total = content_length(head.headers()).context("the server does not say how long the package is")?;
     let mut file = OpenOptions::new().create(true).read(true).append(true).open(&part).with_context(|| format!("open {}", part.display()))?;
-    let held = file.metadata().with_context(|| format!("read {}", part.display()))?.len();
-    let mut have = resume_from(held, total);
-    if have != held {
+    let mut have = file.metadata().with_context(|| format!("read {}", part.display()))?.len();
+    if have > total {
         file.set_len(0).with_context(|| format!("empty {}", part.display()))?;
+        have = 0;
     }
-    let room = free(dir)?;
+    let room = skyward_block::mount::space(dir).with_context(|| format!("read the free space of {}", dir.display()))?.available;
     if total - have > room {
         bail!(NoRoom { needed: total - have, free: room });
     }
@@ -216,7 +180,7 @@ fn fetch_as<D: Digest>(agent: &ureq::Agent, url: &str, path: &Path, sum: &str, s
         }
         file.sync_all().with_context(|| format!("write {} through", part.display()))?;
     }
-    if hex(&hash.finalize()) != sum.to_lowercase() {
+    if hex::encode(hash.finalize()) != sum.to_lowercase() {
         drop(file);
         fs::remove_file(&part).with_context(|| format!("delete {}", part.display()))?;
         bail!(Damaged);
@@ -239,24 +203,6 @@ mod tests {
     }
 
     #[test]
-    fn a_package_is_named_by_one_component_that_cannot_lead_out_of_its_folder() {
-        let folder = Path::new("/sdcard/downloaded_rom");
-        assert_eq!(package(folder, "ishtar-ota_full-OS3.0.310.0.WMACNXM.zip"), Some(folder.join("ishtar-ota_full-OS3.0.310.0.WMACNXM.zip")));
-        assert_eq!(package(folder, ""), None, "nothing is no package");
-        for led_away in ["../locksettings.db", "..", ".", "/sdcard/a.zip", "a/../../b.zip", "a/b.zip"] {
-            assert_eq!(package(folder, led_away), None, "{led_away} leads out of the folder");
-        }
-    }
-
-    #[test]
-    fn a_download_goes_on_from_what_its_part_holds_but_not_from_more_than_the_package() {
-        assert_eq!(resume_from(0, 100), 0);
-        assert_eq!(resume_from(40, 100), 40, "a paused download goes on from its part's own length");
-        assert_eq!(resume_from(100, 100), 100, "a part as long as the package is only checked");
-        assert_eq!(resume_from(101, 100), 0, "a longer part is of another package and is let go");
-    }
-
-    #[test]
     fn what_is_there_is_read_for_its_digest() {
         let dir = std::env::temp_dir().join(format!("skyward-net-hash-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
@@ -264,18 +210,12 @@ mod tests {
         fs::write(&path, vec![7u8; CHUNK + 5]).unwrap();
         let mut seen = Vec::new();
         let hash = hash_of::<Md5>(&mut File::open(&path).unwrap(), (CHUNK + 5) as u64, &AtomicBool::new(false), &mut |p| seen.push(p)).unwrap();
-        assert_eq!(hex(&hash.finalize()), hex(&Md5::digest(vec![7u8; CHUNK + 5])));
+        assert_eq!(hash.finalize(), Md5::digest(vec![7u8; CHUNK + 5]));
         assert_eq!(seen.last(), Some(&Progress::Checking { done: (CHUNK + 5) as u64, total: (CHUNK + 5) as u64 }));
         let hash = hash_of::<Sha256>(&mut File::open(&path).unwrap(), (CHUNK + 5) as u64, &AtomicBool::new(false), &mut |_| {}).unwrap();
-        assert_eq!(hex(&hash.finalize()), hex(&Sha256::digest(vec![7u8; CHUNK + 5])));
+        assert_eq!(hash.finalize(), Sha256::digest(vec![7u8; CHUNK + 5]));
         let stopped = hash_of::<Md5>(&mut File::open(&path).unwrap(), 1, &AtomicBool::new(true), &mut |_| {});
         assert!(stopped.unwrap_err().is::<crate::Stopped>());
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn free_space_is_read_from_the_filesystem() {
-        assert!(free(&std::env::temp_dir()).unwrap() > 0);
-        assert!(free(Path::new("/no/such/folder")).is_err());
     }
 }

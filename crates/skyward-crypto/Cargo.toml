@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 anyhow = { workspace = true }
 sha2 = "0.10.9"
@@ -12,9 +15,6 @@ hex = { workspace = true }
 hmac = "0.12.1"
 scrypt = { version = "0.11.0", default-features = false }
 skyward-binder = { path = "../skyward-binder" }
-# The table that says how the data partition is encrypted, and the device
-# mapper that reads it through, are read on the phone and on the computer
-# that runs the readers' tests.
 skyward-block = { path = "../skyward-block" }
 # The phone's own stores are sqlite databases, read on the phone and in the
 # tests of the readers.
@@ -22,5 +22,3 @@ rusqlite = { version = "0.40.2", features = ["bundled"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = { workspace = true }
-# The log the phone keeps, where what the recovery did is written.
-skyward-sys = { path = "../skyward-sys" }
