@@ -797,6 +797,27 @@ mod tests {
     }
 
     #[test]
+    fn every_phone_the_tree_describes_is_read() {
+        // A field the schema gains or loses leaves the phones the tree
+        // describes unread, and a recovery built for one of them without a
+        // configuration it can read does not start.
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../devices");
+        let mut read = 0;
+        for entry in std::fs::read_dir(&folder).expect("the tree describes its phones") {
+            let path = entry.unwrap().path();
+            if path.extension().is_none_or(|e| e != "toml") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let cfg = DeviceConfig::parse(&source).unwrap_or_else(|e| panic!("{}: {e:#}", path.display()));
+            let named = path.file_stem().unwrap().to_string_lossy().into_owned();
+            assert_eq!(cfg.device.codename, named, "{} describes {named}", path.display());
+            read += 1;
+        }
+        assert!(read > 0, "the tree describes at least one phone");
+    }
+
+    #[test]
     fn parses_minimal() {
         let cfg = DeviceConfig::parse("[device]\ncodename = \"nezha\"\n").unwrap();
         assert_eq!(cfg.device.codename, "nezha");

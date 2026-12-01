@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, anyhow};
+use anyhow::{anyhow, Context, Result};
 use evdev::raw_stream::RawDevice;
 use evdev::{AbsoluteAxisCode, EventSummary, InputEvent, KeyCode, PropType, SynchronizationCode};
 use skyward_config::Write;
@@ -9,7 +9,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 pub enum Event {
     /// A touch and when the panel reported it, on [`monotonic_ms`]'s clock.
@@ -21,10 +21,7 @@ pub enum Event {
 /// Milliseconds on the monotonic clock, which the touch panel stamps its
 /// events with.
 pub fn monotonic_ms() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     assert_eq!(rc, 0, "read the monotonic clock");
     ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000
@@ -38,12 +35,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-const KEYS: [KeyCode; 4] = [
-    KeyCode::KEY_POWER,
-    KeyCode::KEY_VOLUMEUP,
-    KeyCode::KEY_VOLUMEDOWN,
-    KeyCode::KEY_BACK,
-];
+const KEYS: [KeyCode; 4] = [KeyCode::KEY_POWER, KeyCode::KEY_VOLUMEUP, KeyCode::KEY_VOLUMEDOWN, KeyCode::KEY_BACK];
 
 fn key_of(code: KeyCode) -> Option<Key> {
     match code {
@@ -99,12 +91,8 @@ impl Panel {
         let mut slots = 1;
         for (axis, info) in dev.get_absinfo().context("read touch axis ranges")? {
             match axis {
-                AbsoluteAxisCode::ABS_MT_POSITION_X => {
-                    x_range = Some((info.minimum(), info.maximum()))
-                }
-                AbsoluteAxisCode::ABS_MT_POSITION_Y => {
-                    y_range = Some((info.minimum(), info.maximum()))
-                }
+                AbsoluteAxisCode::ABS_MT_POSITION_X => x_range = Some((info.minimum(), info.maximum())),
+                AbsoluteAxisCode::ABS_MT_POSITION_Y => y_range = Some((info.minimum(), info.maximum())),
                 AbsoluteAxisCode::ABS_MT_SLOT => slots = info.maximum() as usize + 1,
                 _ => {}
             }
@@ -117,34 +105,16 @@ impl Panel {
         let request = (1u32 << 30) | (4u32 << 16) | (u32::from(b'E') << 8) | 0xa0;
         let clock: libc::c_int = libc::CLOCK_MONOTONIC;
         if unsafe { libc::ioctl(dev.as_raw_fd(), request as _, &clock) } < 0 {
-            return Err(io::Error::last_os_error())
-                .context("stamp touch events with the monotonic clock");
+            return Err(io::Error::last_os_error()).context("stamp touch events with the monotonic clock");
         }
         set_nonblocking(dev.as_raw_fd()).context("make touch non-blocking")?;
-        let mut panel = Panel {
-            dev,
-            path,
-            x_range,
-            y_range,
-            slots,
-            slot: 0,
-            down: false,
-            was_down: false,
-            raw: (0, 0),
-            moved: false,
-            dropped: false,
-        };
+        let mut panel =
+            Panel { dev, path, x_range, y_range, slots, slot: 0, down: false, was_down: false, raw: (0, 0), moved: false, dropped: false };
         // The kernel drops a position equal to the one a slot already holds,
         // so a touch landing where the last one lifted carries no position;
         // start from what the panel holds now.
         panel.resync().context("read the touch state")?;
-        eprintln!(
-            "touch {:?}: x {:?} y {:?}, {slots} slots, slot 0 at {:?}",
-            panel.dev.name().unwrap_or("?"),
-            x_range,
-            y_range,
-            panel.raw
-        );
+        eprintln!("touch {:?}: x {:?} y {:?}, {slots} slots, slot 0 at {:?}", panel.dev.name().unwrap_or("?"), x_range, y_range, panel.raw);
         Ok(panel)
     }
 
@@ -169,9 +139,7 @@ impl Panel {
         for e in events {
             match e.destructure() {
                 // Skip to the next report and read the state back there.
-                EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => {
-                    self.dropped = true
-                }
+                EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => self.dropped = true,
                 EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
                     if std::mem::take(&mut self.dropped) {
                         self.resync()?;
@@ -190,27 +158,14 @@ impl Panel {
                     self.was_down = self.down;
                     self.moved = false;
                 }
-                // A Xiaomi controller in its low-power gesture mode tells of
-                // a double tap on the dark panel as a wake-up key.
-                EventSummary::Key(_, KeyCode::KEY_WAKEUP, v) if v <= 1 => {
-                    out.push(Event::Key(Key::Power, v == 1))
-                }
                 _ if self.dropped => {}
                 EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_SLOT, v) => self.slot = v,
-                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v)
-                    if self.slot == 0 =>
-                {
-                    self.down = v >= 0
-                }
-                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v)
-                    if self.slot == 0 =>
-                {
+                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_TRACKING_ID, v) if self.slot == 0 => self.down = v >= 0,
+                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_X, v) if self.slot == 0 => {
                     self.raw.0 = v;
                     self.moved = true;
                 }
-                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_Y, v)
-                    if self.slot == 0 =>
-                {
+                EventSummary::AbsoluteAxis(_, AbsoluteAxisCode::ABS_MT_POSITION_Y, v) if self.slot == 0 => {
                     self.raw.1 = v;
                     self.moved = true;
                 }
@@ -219,54 +174,6 @@ impl Panel {
         }
         Ok(())
     }
-}
-
-const XIAOMI_TOUCH: &str = "/dev/xiaomi-touch";
-
-/// A request to Xiaomi's touch driver, as its own touch service sends one.
-#[repr(C)]
-struct XiaomiTouchRequest {
-    touch_id: u8,
-    cmd: u8,
-    mode: u16,
-    len: u16,
-    pad: u16,
-    data: [i32; 256],
-}
-
-/// Turn the controller's double tap with the panel off on or off through
-/// Xiaomi's touch driver: select touch 0 for this client, then set
-/// Touch_Doubletap_Mode (14). The driver keeps the controller in its
-/// low-power gesture mode while the panel is off, and reports a double tap
-/// as KEY_WAKEUP.
-fn xiaomi_double_tap(on: bool) -> Result<()> {
-    let dev = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(XIAOMI_TOUCH)
-        .with_context(|| format!("open {XIAOMI_TOUCH}"))?;
-    // _IO('T', 3): choose which touchscreen this client speaks for.
-    let select = (u32::from(b'T') << 8) | 3;
-    if unsafe { libc::ioctl(dev.as_raw_fd(), select as _, 0usize) } < 0 {
-        return Err(io::Error::last_os_error()).context("select touch 0");
-    }
-    let mut req = XiaomiTouchRequest {
-        touch_id: 0,
-        cmd: 0,
-        mode: 14,
-        len: 1,
-        pad: 0,
-        data: [0; 256],
-    };
-    req.data[0] = i32::from(on);
-    // _IOW('T', 0, struct): set a mode's current value.
-    let set = (1u32 << 30)
-        | ((std::mem::size_of::<XiaomiTouchRequest>() as u32) << 16)
-        | (u32::from(b'T') << 8);
-    if unsafe { libc::ioctl(dev.as_raw_fd(), set as _, &mut req) } < 0 {
-        return Err(io::Error::last_os_error()).context("set Touch_Doubletap_Mode");
-    }
-    Ok(())
 }
 
 /// The touchscreen and the hardware buttons. /dev/input is watched, so a
@@ -282,15 +189,12 @@ pub struct Inputs {
     seen: HashSet<PathBuf>,
     /// What the touchscreen is told each time its panel is taken in.
     touch_writes: Vec<Write>,
-    /// Whether the controller is asked to keep sensing double taps with
-    /// the panel off, where its driver takes that.
-    double_tap: bool,
     w: f32,
     h: f32,
 }
 
 impl Inputs {
-    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>, double_tap: bool) -> Result<Self> {
+    pub fn open(w: u32, h: u32, touch_writes: Vec<Write>) -> Result<Self> {
         let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
         if fd < 0 {
             return Err(io::Error::last_os_error()).context("create inotify instance");
@@ -299,9 +203,7 @@ impl Inputs {
         let dir = CString::new("/dev/input")?;
         // IN_ATTRIB too: ueventd sets a node's owner and mode right after
         // creating it, and the node may only open once that is done.
-        if unsafe { libc::inotify_add_watch(fd, dir.as_ptr(), libc::IN_CREATE | libc::IN_ATTRIB) }
-            < 0
-        {
+        if unsafe { libc::inotify_add_watch(fd, dir.as_ptr(), libc::IN_CREATE | libc::IN_ATTRIB) } < 0 {
             return Err(io::Error::last_os_error()).context("watch /dev/input");
         }
         let wakeful = Wakeful::new()?;
@@ -313,7 +215,6 @@ impl Inputs {
             buttons: Vec::new(),
             seen: HashSet::new(),
             touch_writes,
-            double_tap,
             w: w as f32,
             h: h as f32,
         };
@@ -334,37 +235,17 @@ impl Inputs {
                 continue;
             }
             let direct = dev.properties().contains(PropType::DIRECT);
-            let mt = dev.supported_absolute_axes().is_some_and(|a| {
-                a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X)
-                    && a.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y)
-            });
-            let keys = dev
-                .supported_keys()
-                .is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
-            eprintln!(
-                "input {}: {:?} direct={direct} multitouch={mt} keys={keys}",
-                path.display(),
-                dev.name().unwrap_or("?")
-            );
+            let mt = dev
+                .supported_absolute_axes()
+                .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X) && a.contains(AbsoluteAxisCode::ABS_MT_POSITION_Y));
+            let keys = dev.supported_keys().is_some_and(|k| KEYS.iter().any(|c| k.contains(*c)));
+            eprintln!("input {}: {:?} direct={direct} multitouch={mt} keys={keys}", path.display(), dev.name().unwrap_or("?"));
             if direct && mt && self.panel.is_none() {
                 self.wakeful.add(dev.as_raw_fd())?;
                 self.panel = Some(Panel::new(path, dev)?);
                 for w in &self.touch_writes {
-                    fs::write(&w.path, &w.value)
-                        .with_context(|| format!("write {} to {}", w.value, w.path))?;
-                    skyward_sys::kmsg(&format!(
-                        "wrote {} to {} for the touchscreen",
-                        w.value, w.path
-                    ))?;
-                }
-                if self.double_tap && std::path::Path::new(XIAOMI_TOUCH).exists() {
-                    let said = match xiaomi_double_tap(true) {
-                        Ok(()) => {
-                            "double tap to wake turned on in the Xiaomi touch driver".to_string()
-                        }
-                        Err(e) => format!("double tap to wake not turned on: {e:#}"),
-                    };
-                    skyward_sys::kmsg(&said)?;
+                    fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
+                    skyward_sys::kmsg(&format!("wrote {} to {} for the touchscreen", w.value, w.path))?;
                 }
             } else if keys {
                 set_nonblocking(dev.as_raw_fd()).context("make buttons non-blocking")?;
@@ -380,8 +261,7 @@ impl Inputs {
         let mut buf = [0u8; 4096];
         let mut any = false;
         loop {
-            let n =
-                unsafe { libc::read(self.watch.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            let n = unsafe { libc::read(self.watch.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
             if n >= 0 {
                 any = true;
                 continue;
@@ -398,18 +278,6 @@ impl Inputs {
     /// Whether a touch panel has come up.
     pub fn has_panel(&self) -> bool {
         self.panel.is_some()
-    }
-
-    /// Where the touch panel's input node is under /sys, which is what says
-    /// whether it may wake the phone from a suspend.
-    ///
-    /// The node is `/dev/input/eventN`, and the class folder of the same name
-    /// holds the `device` link to the driver's own device, whose
-    /// `power/wakeup` is the switch. `None` until a panel has come up.
-    pub fn panel_node(&self) -> Option<PathBuf> {
-        let panel = self.panel.as_ref()?;
-        let name = panel.path.file_name()?.to_str()?;
-        Some(Path::new("/sys/class/input").join(name))
     }
 
     /// Readable while a device has something queued, or /dev/input changed.

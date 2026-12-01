@@ -8,8 +8,8 @@ use crate::adb::{self, Connection, Offer, Service};
 use crate::asked::Asked;
 use crate::blockmap::BlockMap;
 use crate::ffs::{Endpoints, Shared, Usb};
-use crate::fuse::{self, Fault, LocalFile, Mount, Name};
-use crate::image::{self, ImageKind};
+use crate::fuse::{self, Fault, LocalFile, Mount};
+use crate::image::{self, Image, ImageKind, Layout, Place, Target};
 use crate::keep::Kept;
 use crate::ota::{self, Log, Status};
 use crate::package::{self, Build, Package, Phone, Update};
@@ -17,6 +17,7 @@ use crate::script::{self, Bar, Request};
 use crate::signature::{self, Verdict};
 use crate::{Command, Event, Failure, Options, Outcome, Reflash, Refusal, Stage, ENGINE_LOG, SCRIPT_LOG};
 use anyhow::{anyhow, bail, ensure, Context as _, Result};
+use skyward_sys::worker::{Teller, Worker};
 use skyward_sys::{kmsg, prop};
 use skyward_vab::{Slot, SlotMaps, SnapshotState};
 use std::collections::HashSet;
@@ -29,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// What runs right before update_engine or an install script starts
@@ -61,12 +62,10 @@ const LINGER: Duration = Duration::from_secs(1);
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
 pub struct Installer {
-    events: Receiver<Event>,
     commands: Sender<Command>,
-    /// Readable while events wait.
-    wake: OwnedFd,
     shared: Arc<Shared>,
-    thread: Option<JoinHandle<()>>,
+    /// The screen lets it go once it has finished.
+    worker: Worker<Event>,
 }
 
 impl Installer {
@@ -110,36 +109,30 @@ impl Installer {
         options: Options,
         work: impl FnOnce(&mut Context) -> Outcome + Send + 'static,
     ) -> Result<Installer> {
-        let (wake, signal) = pipe(libc::O_NONBLOCK)?;
-        let (event_tx, events) = mpsc::channel();
         let (commands, command_rx) = mpsc::channel();
         let shared = Arc::new(Shared::default());
-        let mut ctx =
-            Context { events: event_tx, signal, commands: command_rx, shared: shared.clone(), detach: Some(detach), options, origin };
-        let thread = thread::Builder::new()
-            .name("installer".into())
-            .spawn(move || {
-                let outcome = work(&mut ctx);
-                let _ = kmsg(&format!("install: {outcome:?}"));
-                ctx.send(Event::Finished(outcome));
-            })
-            .context("start the installer")?;
-        Ok(Installer { events, commands, wake, shared, thread: Some(thread) })
+        let theirs = shared.clone();
+        let worker = Worker::start("installer", move |events| {
+            let mut ctx = Context { events, commands: command_rx, shared: theirs, detach: Some(detach), options, origin };
+            let outcome = work(&mut ctx);
+            let _ = kmsg(&format!("install: {outcome:?}"));
+            ctx.send(Event::Finished(outcome));
+        })?;
+        Ok(Installer { commands, shared, worker })
     }
 
+    /// Readable while events wait.
     pub fn fd(&self) -> RawFd {
-        self.wake.as_raw_fd()
+        self.worker.fd()
     }
 
     /// The events since the last call.
     pub fn events(&self) -> Vec<Event> {
-        let mut drain = [0u8; 64];
-        while unsafe { libc::read(self.wake.as_raw_fd(), drain.as_mut_ptr().cast(), drain.len()) } > 0 {}
-        self.events.try_iter().collect()
+        self.worker.events()
     }
 
     /// Write the image the installer holds to `partition` in `slots`.
-    pub fn flash(&self, partition: &'static str, slots: Vec<Slot>) {
+    pub fn flash(&self, partition: String, slots: Vec<Slot>) {
         // Only a finished installer stops listening, and then there is
         // nothing left to write.
         let _ = self.commands.send(Command::Flash { partition, slots });
@@ -174,15 +167,6 @@ impl Installer {
     }
 }
 
-impl Drop for Installer {
-    /// The screen lets the installer go once it has finished.
-    fn drop(&mut self) {
-        if let Some(thread) = self.thread.take() {
-            thread.join().expect("the installer does not panic");
-        }
-    }
-}
-
 /// Where the package comes from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Origin {
@@ -196,25 +180,8 @@ enum Origin {
     Asked { retry: bool },
 }
 
-/// The name a package the phone holds as a file is served under beside
-/// package.zip, so that an install script handed that path names what it is
-/// installing.
-///
-/// A package the computer sends with `adb sideload` has none: the service
-/// string that offers it gives its length and its block size and nothing
-/// else, so the name the user typed stays on the computer, as it does for
-/// Android's own recovery. Such a package is served under package.zip alone,
-/// which is what this recovery has always done. A package the phone holds as
-/// a file is served under that file's own name too: it is the name the owner
-/// picked, and the one a script naming what it installs should see.
-fn name_of(path: &Path) -> Option<Name> {
-    Name::of(path)
-}
-
 struct Context {
-    events: Sender<Event>,
-    /// The write end of the wake pipe.
-    signal: OwnedFd,
+    events: Teller<Event>,
     commands: Receiver<Command>,
     shared: Arc<Shared>,
     detach: Option<Detach>,
@@ -224,10 +191,7 @@ struct Context {
 
 impl Context {
     fn send(&self, event: Event) {
-        if self.events.send(event).is_ok() {
-            // A full pipe already wakes the screen.
-            unsafe { libc::write(self.signal.as_raw_fd(), [1u8].as_ptr().cast(), 1) };
-        }
+        self.events.tell(event);
     }
 }
 
@@ -288,9 +252,7 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
         return (outcome, conn);
     }
     ctx.send(Event::Checking { size: offer.size });
-    // A package the computer sends comes with no name: the service string it
-    // was offered in says nothing of one.
-    let mounted = match fuse::mount(offer, None) {
+    let mounted = match fuse::mount(offer) {
         Ok(mounted) => mounted,
         Err(e) => {
             let outcome = failed(e);
@@ -299,7 +261,7 @@ fn receive(ctx: &mut Context, mut conn: Connection<Endpoints>, offer: Offer, res
         }
     };
     let mount = mounted.serve(conn);
-    let done = install(ctx, &mount, offer.size).unwrap_or_else(Done::Error);
+    let done = install(ctx, &mount, offer.size, None).unwrap_or_else(Done::Error);
     let (mut conn, served) = mount.unmount();
     let outcome = conclude(done, served, ctx.origin);
     finish(&mut conn, ending(&outcome));
@@ -313,14 +275,11 @@ fn run_file(ctx: &mut Context, path: &Path) -> Outcome {
         Err(e) => return Outcome::Failed(Failure::Unreadable(format!("{e:#}"))),
     };
     let _ = kmsg(&format!("install: {}, {} bytes", path.display(), offer.size));
-    serve_local(ctx, file, offer, path, name_of(path))
+    serve_local(ctx, file, offer, path, path.file_name().and_then(|name| name.to_str()))
 }
 
 /// Install the package the system left on a partition, read through the
-/// map of its blocks at `map`. The map is a name for where the package's
-/// blocks are, not the name of the package: the file the map describes is
-/// the one the owner picked, and nothing here remembers what it was called,
-/// so the package is served under package.zip alone.
+/// map of its blocks at `map`.
 fn run_mapped(ctx: &mut Context, map: &Path) -> Outcome {
     let (blocks, offer) = match BlockMap::read(map).and_then(|m| m.open()) {
         Ok(opened) => opened,
@@ -330,15 +289,9 @@ fn run_mapped(ctx: &mut Context, map: &Path) -> Outcome {
     serve_local(ctx, blocks, offer, map, None)
 }
 
-/// Serve a package the phone holds, which `path` names, and install it. It
-/// is served under `name` beside package.zip where there is one.
-fn serve_local<S: fuse::Source + Send + 'static>(
-    ctx: &mut Context,
-    source: S,
-    offer: Offer,
-    path: &Path,
-    name: Option<Name>,
-) -> Outcome {
+/// Serve a package the phone holds, which `path` names, and install it;
+/// `file_name` is the name of its file, where it lies in one of its own.
+fn serve_local<S: fuse::Source + Send + 'static>(ctx: &mut Context, source: S, offer: Offer, path: &Path, file_name: Option<&str>) -> Outcome {
     if offer.size == 0 {
         return Outcome::Refused(Refusal::Unknown);
     }
@@ -346,12 +299,12 @@ fn serve_local<S: fuse::Source + Send + 'static>(
         return failed(anyhow!(e).context(format!("serve {}", path.display())));
     }
     ctx.send(Event::Checking { size: offer.size });
-    let mounted = match fuse::mount(offer, name) {
+    let mounted = match fuse::mount(offer) {
         Ok(mounted) => mounted,
         Err(e) => return failed(e),
     };
     let mount = mounted.serve(source);
-    let done = install(ctx, &mount, offer.size).unwrap_or_else(Done::Error);
+    let done = install(ctx, &mount, offer.size, file_name).unwrap_or_else(Done::Error);
     let (_, served) = mount.unmount();
     conclude(done, served, ctx.origin)
 }
@@ -474,44 +427,26 @@ fn conclude(done: Done, served: Result<Option<Fault>>, origin: Origin) -> Outcom
     }
 }
 
-fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64) -> Result<Done> {
-    let file = File::open(mount.path()).context("open the package")?;
+/// Install the package being served, `size` bytes; `file_name` is the name
+/// of its file, where it is one on the phone.
+fn install<S>(ctx: &mut Context, mount: &Mount<S>, size: u64, file_name: Option<&str>) -> Result<Done> {
+    let file = File::open(fuse::PACKAGE).context("open the package")?;
     let package = package::identify(BufReader::with_capacity(1 << 16, file))?;
     let _ = kmsg(&format!("install: {}", describe(&package)));
-    let done = match package {
+    match package {
         Package::Update(update) => update_system(ctx, mount, &update),
         // The system asks for packages that install themselves, as Android's
         // own recovery takes nothing else; an image needs someone to say
         // where it goes.
-        Package::Image(_) if matches!(ctx.origin, Origin::Asked { .. }) => Ok(Done::Decided(Outcome::Refused(Refusal::Image))),
-        Package::Image(kind) => flash_image(ctx, mount, kind, size),
-        Package::Script => run_script(ctx, mount, size),
+        Package::Image(image) if matches!(ctx.origin, Origin::Asked { .. }) => Ok(Done::Decided(Outcome::Refused(match image.kind {
+            ImageKind::Other => Refusal::Unknown,
+            _ => Refusal::Image,
+        }))),
+        Package::Image(image) => flash_image(ctx, &image, file_name),
+        Package::Script => run_script(ctx, size),
         Package::System(contents) => install_system(ctx, &contents),
         Package::Unknown => Ok(Done::Decided(Outcome::Refused(Refusal::Unknown))),
-    }?;
-    let worked = matches!(done, Done::Decided(Outcome::Flashed { .. } | Outcome::Installed { .. }) | Done::Script { code: 0, .. });
-    if worked && ctx.options.disable_avb {
-        let results = crate::avb::disable(Path::new(skyward_block::BY_NAME));
-        let mut changed = Vec::new();
-        let mut failed = Vec::new();
-        for (name, result) in results {
-            match &result {
-                Ok(crate::avb::Done::Set) => changed.push(name.clone()),
-                Ok(crate::avb::Done::Already) => {}
-                Err(e) => failed.push(format!("{name}: {e:#}")),
-            }
-            let _ = kmsg(&format!("install: disable AVB2.0 on {name}: {result:?}"));
-        }
-        ctx.send(Event::Avb(crate::Avb {
-            slot: None,
-            done: match failed.is_empty() {
-                true if changed.is_empty() => Ok(None),
-                true => Ok(Some(changed.join(", "))),
-                false => Err(failed.join("; ")),
-            },
-        }));
     }
-    Ok(done)
 }
 
 /// Install the system in the package beside the installed one, once the
@@ -619,7 +554,8 @@ fn detach_once(ctx: &mut Context) -> Result<()> {
 fn describe(package: &Package) -> String {
     match package {
         Package::Update(u) => format!("an update to {}", u.version().unwrap_or("an unnamed version")),
-        Package::Image(kind) => format!("an image of {kind:?}"),
+        Package::Image(image) if image.layout.sparse => format!("a sparse image of {:?}, {} bytes in its partition", image.kind, image.layout.size),
+        Package::Image(image) => format!("an image of {:?}", image.kind),
         Package::Script => "a zip with an install script".into(),
         Package::System(c) => format!("the system {} {}, to install beside the installed one", c.manifest.name, c.manifest.version),
         Package::Unknown => "a file of no known kind".into(),
@@ -754,11 +690,15 @@ enum Line {
 /// Run update_engine on the package, telling the screen how far it is,
 /// and give its exit code.
 fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
-    let (status_read, status_write) = pipe(0)?;
+    // How far the program is in writing the system is how much of the
+    // payload it has read, followed from before it starts so that none of
+    // its reads is missed.
+    mount.follow(update.payload_offset, update.payload_size);
+    let (status_read, status_write) = pipe()?;
     let status_fd = status_write.as_raw_fd();
     let mut command = std::process::Command::new(ota::PROGRAM);
     command
-        .args(ota::arguments(mount.path(), update, status_fd))
+        .args(ota::arguments(fuse::PACKAGE, update, status_fd))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
@@ -799,18 +739,10 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
     let mut stage = Stage::Writing { done: 0, total };
     ctx.send(Event::Progress(stage.clone()));
     let mut told = Instant::now();
-    let (mut partitions, mut verifying, mut finishing, mut error, mut progress) = (0, None, false, None, None);
+    let (mut partitions, mut verifying, mut finishing, mut error) = (0, None, false, None);
     loop {
         match rx.recv_timeout(PROGRESS_EVERY) {
             Ok(Line::Status(Status::Step(step))) => finishing = step == 2,
-            Ok(Line::Status(Status::Progress(value))) | Ok(Line::Log(Log::Progress(value))) => {
-                // The engine's own count, never how far into the package
-                // something has read: the zip's directory is at its end and
-                // is read before any of it is applied.
-                if !finishing && verifying.is_none() {
-                    progress = Some(progress.unwrap_or(0).max(value));
-                }
-            }
             Ok(Line::Status(Status::Error(code))) => error = Some(code),
             Ok(Line::Log(Log::Partition(_))) => partitions += 1,
             Ok(Line::Log(Log::Overwriting)) => ctx.send(Event::Overwriting),
@@ -824,7 +756,7 @@ fn apply<S>(ctx: &Context, mount: &Mount<S>, update: &Update) -> Result<i32> {
         } else if let Some((index, partition)) = &verifying {
             Stage::Verifying { index: *index, count: partitions.max(index + 1), partition: partition.clone() }
         } else {
-            Stage::Writing { done: total.saturating_mul(u64::from(progress.unwrap_or(0))) / 1000, total }
+            Stage::Writing { done: mount.followed(), total }
         };
         let moved_on = std::mem::discriminant(&now) != std::mem::discriminant(&stage);
         if now != stage && (moved_on || told.elapsed() >= PROGRESS_EVERY) {
@@ -857,139 +789,123 @@ fn lines(from: impl Read, mut each: impl FnMut(&str) -> io::Result<()>) -> io::R
     }
 }
 
-fn flash_image<S>(ctx: &mut Context, mount: &Mount<S>, kind: ImageKind, size: u64) -> Result<Done> {
+/// Write the image being served to the partition the screen picks among
+/// those it can go to; `file_name` is the name of its file, where it is
+/// one on the phone. A partition the phone has in each slot is written as
+/// it lies. A logical one is first made as large as the image, and super
+/// is written whole, both once the recovery has moved off the installed
+/// system, and neither while an update is in flight, whose partitions
+/// they are.
+fn flash_image(ctx: &mut Context, image: &Image, file_name: Option<&str>) -> Result<Done> {
     let dir = Path::new(skyward_block::BY_NAME);
-    let partitions: Vec<&'static str> = match kind {
-        ImageKind::Logical { .. } => {
-            let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-            skyward_vab::slot_bases(slot)?.into_iter().map(|b| &*Box::leak(b.into_boxed_str())).collect()
-        }
-        _ => image::partitions(kind, dir)?,
-    };
+    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
+    // A super that does not read lists no partition to write into.
+    let logical = skyward_vab::slot_names(slot).unwrap_or_else(|e| {
+        let _ = kmsg(&format!("install: super lists no logical partitions: {e:#}"));
+        Vec::new()
+    });
+    let all = image::targets(image.kind, file_name.map(image::named), dir, &logical)?;
+    let state = skyward_vab::snapshot_state()?;
+    let partitions: Vec<Target> = all.iter().filter(|t| state == SnapshotState::None || t.place == Place::Slotted).cloned().collect();
     if partitions.is_empty() {
-        return Ok(Done::Decided(Outcome::Refused(Refusal::NoPartition)));
+        let refusal = match image.kind {
+            _ if !all.is_empty() => Refusal::Pending(state),
+            ImageKind::Other => Refusal::Unknown,
+            _ => Refusal::NoPartition,
+        };
+        return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
-    ctx.send(Event::Image { kind, size, partitions: partitions.clone() });
+    let layout = &image.layout;
+    ctx.send(Event::Image { kind: image.kind, size: layout.size, partitions: partitions.clone() });
     let (partition, slots) = match ctx.commands.recv() {
         Ok(Command::Flash { partition, slots }) => (partition, slots),
         Ok(Command::Cancel) | Err(_) => return Ok(Done::Decided(Outcome::Cancelled)),
         Ok(other) => bail!("an image waiting for its partition was told {other:?}"),
     };
-    ensure!(partitions.contains(&partition), "{partition} is not among {partitions:?}");
-    if let ImageKind::Super { sparse } = kind {
-        return flash_super(ctx, mount, partition, sparse, size);
-    }
-    if let ImageKind::Logical { sparse } = kind {
-        return flash_logical(ctx, mount, partition, &slots, sparse, size);
-    }
-    ensure!(!slots.is_empty(), "no slot chosen for {partition}");
-    if [skyward_systems::store::BOOT, skyward_systems::store::INIT_BOOT].contains(&partition) {
-        installed_boot_set()?;
-    }
-    let devices: Vec<_> = slots.iter().map(|&slot| image::device(dir, partition, slot)).collect();
-    let mut file = BufReader::with_capacity(1 << 20, File::open(mount.path()).context("open the package")?);
-    let mut told: Option<Instant> = None;
-    image::flash(&mut file, size, &devices, &mut |done, total| {
-        if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
-            ctx.send(Event::Progress(Stage::Flashing { done, total }));
-            told = Some(Instant::now());
+    let target = partitions.iter().find(|t| t.name == partition).with_context(|| format!("{partition} is not among {partitions:?}"))?;
+    let mut file = BufReader::with_capacity(1 << 20, File::open(fuse::PACKAGE).context("open the package")?);
+    match target.place {
+        Place::Slotted => {
+            ensure!(!slots.is_empty(), "no slot chosen for {partition}");
+            if [skyward_systems::store::BOOT, skyward_systems::store::INIT_BOOT].contains(&partition.as_str()) {
+                installed_boot_set()?;
+            }
+            let devices: Vec<_> = slots.iter().map(|&slot| image::device(dir, &partition, slot)).collect();
+            write_unmounted(ctx, &mut file, layout, &devices)?;
         }
-    })?;
+        Place::Single => {
+            ensure!(slots.is_empty(), "{partition} is in no slot, and was sent to {slots:?}");
+            let device = dir.join(&partition);
+            image::check_super(&mut image::Expanded::new(&mut file, layout), skyward_block::size_bytes(&device)?)?;
+            detach_once(ctx)?;
+            write_image(ctx, &mut file, layout, &[device], false)?;
+        }
+        Place::Logical => {
+            ensure!(slots == [slot], "{partition} is a logical partition of slot {slot:?}, and was sent to {slots:?}");
+            skyward_vab::can_remake(slot, &partition, layout.size)?;
+            detach_once(ctx)?;
+            ctx.send(Event::Progress(Stage::Resizing));
+            let remade = skyward_vab::remake(slot, &partition, layout.size)?;
+            let written = write_image(ctx, &mut file, layout, std::slice::from_ref(&remade.device), false);
+            let settled = skyward_vab::settle(&remade).with_context(|| format!("put the mapping of {} away", remade.name));
+            written?;
+            settled?;
+        }
+    }
     Ok(Done::Decided(Outcome::Flashed { partition, slots }))
 }
 
-/// Write a filesystem image to the logical partition `base` of each of
-/// `slots`, through a writable mapping of its own beside any the recovery
-/// uses. The partition keeps its size: an image that expands past it is
-/// refused, since growing it means rewriting super's metadata.
-fn flash_logical<S>(ctx: &mut Context, mount: &Mount<S>, base: &'static str, slots: &[Slot], sparse: bool, size: u64) -> Result<Done> {
-    ensure!(!slots.is_empty(), "no slot chosen for {base}");
-    if let Some(refusal) = short_of_charge(ctx.origin)? {
-        return Ok(Done::Decided(Outcome::Refused(refusal)));
-    }
-    let state = skyward_vab::snapshot_state()?;
-    if state != SnapshotState::None {
-        return Ok(Done::Decided(Outcome::Refused(Refusal::Pending(state))));
-    }
-    let mut file = BufReader::with_capacity(1 << 20, File::open(mount.path()).context("open the package")?);
-    let expanded = if sparse { image::sparse_size(&mut file)? } else { size };
-    let mut wholes = Vec::new();
-    for &slot in slots {
-        let name = format!("skyward-flash-{base}{}", slot.suffix());
-        let whole = skyward_vab::map_whole(slot, base, &name, false)?;
-        let fits = expanded <= whole.size;
-        let _ = kmsg(&format!("install: {base}{} is {} bytes, the image expands to {expanded}", slot.suffix(), whole.size));
-        wholes.push(whole);
-        if !fits {
-            for w in &wholes {
-                let _ = skyward_vab::unmap_whole(w);
-            }
-            bail!("the image expands to {expanded} bytes, more than the {} {base} holds; flash the whole super image instead", wholes.last().map_or(0, |w| w.size));
-        }
-    }
+/// Write the image `file` holds to `devices` as `layout` lays it out and
+/// read it back, telling the screen how far it is.
+fn write_image<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout, devices: &[PathBuf], footer: bool) -> Result<()> {
     let mut told: Option<Instant> = None;
-    let mut progress = |done: u64, total: u64| {
+    image::write(file, layout, devices, footer, &mut |done, total| {
         if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
             ctx.send(Event::Progress(Stage::Flashing { done, total }));
             told = Some(Instant::now());
         }
-    };
-    let result = (|| -> Result<()> {
-        if sparse {
-            for w in &wholes {
-                image::flash_sparse(&mut file, &w.device, &mut progress)?;
-            }
-        } else {
-            for w in &wholes {
-                image::flash(&mut file, size, std::slice::from_ref(&w.device), &mut progress)?;
+    })
+}
+
+/// Write the image to partitions the phone has in each slot. One of them
+/// that is mounted, as the one the firmware the phone's programs load is
+/// on, comes off its mount points while it is written, and goes back on
+/// them after, holding what was written; where a program holds it there,
+/// nothing is written. One marked read-only, as Android marks what it
+/// mounts read-only, has the mark off while it is written, as
+/// update_engine takes it off the partitions it writes, and on again
+/// after.
+fn write_unmounted<R: Read + io::Seek>(ctx: &Context, file: &mut R, layout: &Layout, devices: &[PathBuf]) -> Result<()> {
+    let mut released = Vec::new();
+    let mut unmarked = Vec::new();
+    let readied = (|| -> Result<()> {
+        for device in devices {
+            let mounts = skyward_block::mount::release(device).with_context(|| format!("take {} off its mount points", device.display()))?;
+            released.push((device, mounts));
+            if skyward_block::read_only(device)? {
+                skyward_block::set_read_only(device, false)?;
+                unmarked.push(device);
             }
         }
         Ok(())
     })();
-    for w in &wholes {
-        if let Err(e) = skyward_vab::unmap_whole(w) {
-            let _ = kmsg(&format!("install: {} not unmapped: {e:#}", w.name));
+    let ended = readied.and_then(|()| write_image(ctx, file, layout, devices, true));
+    for device in unmarked {
+        if let Err(e) = skyward_block::set_read_only(device, true) {
+            let _ = kmsg(&format!("install: {} is left writable: {e:#}", device.display()));
         }
     }
-    result?;
-    Ok(Done::Decided(Outcome::Flashed { partition: base, slots: slots.to_vec() }))
-}
-
-/// Write a whole super image over the super partition: every slot's
-/// logical partitions at once. Nothing of either slot may be mounted from
-/// it, and no update may be in flight, as an update's snapshots live in it.
-fn flash_super<S>(ctx: &mut Context, mount: &Mount<S>, partition: &'static str, sparse: bool, size: u64) -> Result<Done> {
-    if let Some(refusal) = short_of_charge(ctx.origin)? {
-        return Ok(Done::Decided(Outcome::Refused(refusal)));
-    }
-    let state = skyward_vab::snapshot_state()?;
-    if state != SnapshotState::None {
-        return Ok(Done::Decided(Outcome::Refused(Refusal::Pending(state))));
-    }
-    detach_once(ctx)?;
-    for slot in [Slot::A, Slot::B] {
-        if let Err(e) = skyward_vab::unmount_partitions(slot) {
-            let _ = kmsg(&format!("install: slot {} partitions not all unmounted before super: {e:#}", slot.letter()));
+    for (device, mounts) in released.iter().filter(|(_, mounts)| !mounts.is_empty()) {
+        match skyward_block::mount::restore(device, mounts) {
+            Ok(()) => {
+                let _ = kmsg(&format!("install: {} is mounted again where it was", device.display()));
+            }
+            Err(e) => {
+                let _ = kmsg(&format!("install: {} is not mounted again where it was: {e:#}", device.display()));
+            }
         }
     }
-    let device = Path::new(skyward_block::BY_NAME).join(partition);
-    let _ = kmsg(&format!("install: writing a {} super image of {size} bytes to {}", if sparse { "sparse" } else { "raw" }, device.display()));
-    let mut file = BufReader::with_capacity(1 << 20, File::open(mount.path()).context("open the package")?);
-    let mut told: Option<Instant> = None;
-    let mut progress = |done: u64, total: u64| {
-        if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
-            ctx.send(Event::Progress(Stage::Flashing { done, total }));
-            told = Some(Instant::now());
-        }
-    };
-    if sparse {
-        image::flash_sparse(&mut file, &device, &mut progress)?;
-    } else {
-        image::flash(&mut file, size, std::slice::from_ref(&device), &mut progress)?;
-    }
-    let _ = kmsg("install: super written and read back; reboot before using either slot");
-    let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-    Ok(Done::Decided(Outcome::Flashed { partition, slots: vec![slot] }))
+    ended
 }
 
 /// Run the install script of the zip being served, `size` bytes, once the
@@ -998,12 +914,12 @@ fn flash_super<S>(ctx: &mut Context, mount: &Mount<S>, partition: &'static str, 
 /// for give them: their shell at /sbin, and the slot's partitions mapped
 /// writable and unmounted. Where the screen asked for it, the zip is first
 /// checked to be signed with one of the phone's update keys.
-fn run_script<S>(ctx: &mut Context, mount: &Mount<S>, size: u64) -> Result<Done> {
+fn run_script(ctx: &mut Context, size: u64) -> Result<Done> {
     if let Some(refusal) = short_of_charge(ctx.origin)? {
         return Ok(Done::Decided(Outcome::Refused(refusal)));
     }
     if ctx.options.signed {
-        match verify_signature(ctx, mount, size)? {
+        match verify_signature(ctx, size)? {
             Verdict::Signed => {}
             Verdict::Unsigned => return Ok(Done::Decided(Outcome::Refused(Refusal::Unsigned))),
             Verdict::Unverified => return Ok(Done::Decided(Outcome::Refused(Refusal::Unverified))),
@@ -1025,7 +941,7 @@ fn run_script<S>(ctx: &mut Context, mount: &Mount<S>, size: u64) -> Result<Done>
         }
     }
     let slot = skyward_vab::current_slot()?.context("not an A/B phone")?;
-    extract_script(mount)?;
+    extract_script()?;
     shell_at_sbin()?;
     let kept = hold(ctx, slot)?;
     installed_boot_set()?;
@@ -1040,7 +956,7 @@ fn run_script<S>(ctx: &mut Context, mount: &Mount<S>, size: u64) -> Result<Done>
         }
     };
     let mounted = skyward_block::mount::mount_ids()?;
-    let ran = run_binary(ctx, mount);
+    let ran = run_binary(ctx);
     if let Err(e) = clean_up(&mounted, &mapped) {
         let _ = kmsg(&format!("install: not all the script left behind was taken away: {e:#}"));
     }
@@ -1057,10 +973,10 @@ fn run_script<S>(ctx: &mut Context, mount: &Mount<S>, size: u64) -> Result<Done>
 /// Check the zip being served, `size` bytes, was signed with one of the
 /// phone's update keys, telling the screen how much of it the check has
 /// read; the screen leaving the page stops it.
-fn verify_signature<S>(ctx: &Context, mount: &Mount<S>, size: u64) -> Result<Verdict> {
+fn verify_signature(ctx: &Context, size: u64) -> Result<Verdict> {
     let certificates = File::open(signature::CERTIFICATES).with_context(|| format!("open {}", signature::CERTIFICATES))?;
     let keys = signature::keys(BufReader::new(certificates)).with_context(|| format!("read {}", signature::CERTIFICATES))?;
-    let package = File::open(mount.path()).context("open the package")?;
+    let package = File::open(fuse::PACKAGE).context("open the package")?;
     let mut told: Option<Instant> = None;
     let verdict = signature::verify(package, size, &keys, |done, total| {
         if done == total || told.is_none_or(|t| t.elapsed() >= PROGRESS_EVERY) {
@@ -1074,8 +990,8 @@ fn verify_signature<S>(ctx: &Context, mount: &Mount<S>, size: u64) -> Result<Ver
 }
 
 /// Put the zip's install script where it runs from, for anyone to run.
-fn extract_script<S>(mount: &Mount<S>) -> Result<()> {
-    let zip = File::open(mount.path()).context("open the package")?;
+fn extract_script() -> Result<()> {
+    let zip = File::open(fuse::PACKAGE).context("open the package")?;
     let mut zip = zip::ZipArchive::new(BufReader::new(zip)).context("read the zip directory")?;
     let mut script = zip.by_name(package::UPDATE_BINARY).context("open the install script")?;
     match fs::remove_file(BINARY) {
@@ -1124,18 +1040,13 @@ impl Drop for Group {
 /// keep all it asks for and writes in the log, and give how it ended and
 /// whether it asked for the cache partition to be erased after. What it
 /// leaves running is ended with it.
-fn run_binary<S>(ctx: &Context, mount: &Mount<S>) -> Result<(i32, bool)> {
+fn run_binary(ctx: &Context) -> Result<(i32, bool)> {
     let mut log = File::create(SCRIPT_LOG).with_context(|| format!("create {SCRIPT_LOG}"))?;
-    let (requests_read, requests_write) = pipe(0)?;
-    let (output_read, output_write) = pipe(0)?;
+    let (requests_read, requests_write) = pipe()?;
+    let (output_read, output_write) = pipe()?;
     let fd = requests_write.as_raw_fd();
-    // The path the script is handed, as Android's own recovery hands it one:
-    // the name of the package file, and nothing else about it. Scripts work
-    // out what they are installing from that name, so it is where the name a
-    // package is served under is given them.
-    let package = mount.path().display().to_string();
     let mut command = std::process::Command::new(BINARY);
-    command.args([API_VERSION, &fd.to_string(), &package]);
+    command.args([API_VERSION, &fd.to_string(), fuse::PACKAGE]);
     // A script started again after a restart cut it off is told so, as
     // Android's own recovery tells it, to pick up where it was.
     if ctx.origin == (Origin::Asked { retry: true }) {
@@ -1268,10 +1179,10 @@ fn failed(e: anyhow::Error) -> Outcome {
     Outcome::Failed(Failure::Error(format!("{e:#}")))
 }
 
-/// A pipe, both ends closed on exec, with `flags` added.
-fn pipe(flags: libc::c_int) -> Result<(OwnedFd, OwnedFd)> {
+/// A pipe, both ends closed on exec.
+fn pipe() -> Result<(OwnedFd, OwnedFd)> {
     let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | flags) } != 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error()).context("make a pipe");
     }
     Ok(unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) })
